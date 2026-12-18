@@ -358,14 +358,31 @@ func (r *Reconciler) Reconcile(ctx context.Context, request reconcile.Request) (
 					return reconcile.Result{}, nil
 				}
 
-				log.Info("Node is not ready for in-place update, will be requeued when the node has the ready-for-update condition", "node", node.Name)
-				return reconcile.Result{}, nil
+				// PoC: forced-shutdown path. For any non-control-plane in-place update, GNA stops
+				// the kubelet and all pods itself instead of waiting for MCM to drain the node.
+				if osc.Spec.InPlaceUpdates != nil {
+					const forcedShutdownGracePeriod = 30 * time.Second
+					log.Info("RadicalInPlaceUpdatePOC: stopping kubelet and pods before update", "gracePeriod", forcedShutdownGracePeriod)
+					if err := r.stopKubeletAndPodsBeforeUpdate(ctx, log, node, forcedShutdownGracePeriod); err != nil {
+						return reconcile.Result{}, fmt.Errorf("stopKubeletAndPodsBeforeUpdate failed: %w", err)
+					}
+					// Set ReadyForUpdate condition and fall through: performInPlaceUpdate() is called later in this same reconcile pass.
+					patch := client.StrategicMergeFrom(node.DeepCopy())
+					setReadyForUpdateCondition(node, metav1.NewTime(r.Clock.Now()))
+					if err := r.Client.Status().Patch(ctx, node, patch); err != nil {
+						return reconcile.Result{}, fmt.Errorf("RadicalInPlaceUpdatePOC: failed to set ReadyForUpdate condition on node %s: %w", node.Name, err)
+					}
+					// Fall through: the ReadyForUpdate condition is now set so the update proceeds in this reconcile pass.
+				} else {
+					log.Info("Node is not ready for in-place update, will be requeued when the node has the ready-for-update condition", "node", node.Name)
+					return reconcile.Result{}, nil
+				}
 			}
 
 			log.Info("Node has label update-result with failed value, will continue retrying the update")
 		} else if kubernetesutils.HasMetaDataLabel(node, machinev1alpha1.LabelKeyNodeUpdateResult, machinev1alpha1.LabelValueNodeUpdateSuccessful) {
-			// ReadyForUpdate condition is stale from the just-completed update. Gardenlet will cleanup the in-place update labels.
-			// Wait before starting the next update so the node is drained again first.
+			// ReadyForUpdate condition is stale from the just-completed update. Gardenlet will clean up the in-place update labels.
+			// Wait before starting the next update.
 			log.Info("Waiting for gardenlet to cleanup in-place update labels after successful in-place update")
 			return reconcile.Result{RequeueAfter: 30 * time.Second}, nil
 		}
