@@ -28,24 +28,35 @@ const containerdSocket = "unix:///run/containerd/containerd.sock"
 // The caller is expected to run the OS update script immediately after this returns.
 func (r *Reconciler) stopKubeletAndPodsBeforeUpdate(ctx context.Context, log logr.Logger, node *corev1.Node, gracePeriod time.Duration) error {
 	log.Info("RadicalInPlaceUpdatePOC: stopKubeletAndPodsBeforeUpdate commencin")
+
+	log.Info("RadicalInPlaceUpdatePOC: stopping kubelet service via D-Bus")
 	if err := r.DBus.Stop(ctx, r.Recorder, node, v1beta1constants.OperatingSystemConfigUnitNameKubeletService); err != nil {
+		log.Error(err, "RadicalInPlaceUpdatePOC: failed to stop kubelet service")
 		return fmt.Errorf("stopping kubelet: %w", err)
 	}
+	log.Info("RadicalInPlaceUpdatePOC: kubelet service stop requested via D-Bus")
 
+	log.Info("RadicalInPlaceUpdatePOC: connecting to CRI runtime", "socket", containerdSocket)
 	runtimeSvc, err := criclient.NewRemoteRuntimeService(ctx, containerdSocket, 10*time.Second, nil, false)
 	if err != nil {
+		log.Error(err, "RadicalInPlaceUpdatePOC: failed to connect to CRI runtime", "socket", containerdSocket)
 		return fmt.Errorf("connecting to CRI at %s: %w", containerdSocket, err)
 	}
 	defer runtimeSvc.Close(ctx)
+	log.Info("RadicalInPlaceUpdatePOC: connected to CRI runtime")
 
+	log.Info("RadicalInPlaceUpdatePOC: listing pod sandboxes")
 	sandboxIDs, err := listSandboxIDs(ctx, runtimeSvc)
 	if err != nil {
+		log.Error(err, "RadicalInPlaceUpdatePOC: failed to list pod sandboxes")
 		return fmt.Errorf("listing pod sandboxes: %w", err)
 	}
 	log.Info("RadicalInPlaceUpdatePOC: terminating pod sandboxes", "count", len(sandboxIDs))
 
 	if stopErr := stopSandboxes(ctx, runtimeSvc, sandboxIDs); stopErr != nil {
 		log.Error(stopErr, "RadicalInPlaceUpdatePOC: errors stopping pod sandboxes (continuing)")
+	} else {
+		log.Info("RadicalInPlaceUpdatePOC: all sandboxes stopped cleanly")
 	}
 
 	log.Info("RadicalInPlaceUpdatePOC: waiting grace period", "gracePeriod", gracePeriod)
@@ -58,6 +69,8 @@ func (r *Reconciler) stopKubeletAndPodsBeforeUpdate(ctx context.Context, log log
 
 	if killErr := killRemainingSandboxes(ctx, log, runtimeSvc); killErr != nil {
 		log.Error(killErr, "RadicalInPlaceUpdatePOC: errors force-removing surviving sandboxes (continuing)")
+	} else {
+		log.Info("RadicalInPlaceUpdatePOC: no surviving sandboxes after grace period")
 	}
 
 	log.Info("RadicalInPlaceUpdatePOC: stopKubeletAndPodsBeforeUpdate complete")
