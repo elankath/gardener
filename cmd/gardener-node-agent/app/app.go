@@ -124,6 +124,7 @@ func getResetCommand(opts *options) *cobra.Command {
 
 func run(ctx context.Context, cancel context.CancelFunc, log logr.Logger, cfg *nodeagentconfigv1alpha1.NodeAgentConfiguration, cfgDir string) error {
 	log.Info("Feature Gates", "featureGates", features.DefaultFeatureGate)
+	log.Info("RadicalInPlaceUpdatePoC: GNA build active - forced shutdown path enabled")
 	fs := afero.Afero{Fs: afero.NewOsFs()}
 
 	if kubeconfig := os.Getenv("KUBECONFIG"); kubeconfig != "" {
