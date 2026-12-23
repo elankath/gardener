@@ -271,6 +271,7 @@ func (r *Reconciler) NodeToSecretMapper() handler.MapFunc {
 // NodeReadyForInPlaceUpdate returns a predicate that returns
 // - true for Create event if the new node has the InPlaceUpdate condition with the reason ReadyForUpdate.
 // - true for Update event if the new node has the InPlaceUpdate condition with the reason ReadyForUpdate and old node doesn't.
+// - true for Update event (RadicalInPlaceUpdatePoC) if selected-for-update=true is newly set on the node.
 // - false for Delete and Generic events.
 func (r *Reconciler) NodeReadyForInPlaceUpdate() predicate.Predicate {
 	return predicate.Funcs{
@@ -290,6 +291,25 @@ func (r *Reconciler) NodeReadyForInPlaceUpdate() predicate.Predicate {
 			newNode, ok := e.ObjectNew.(*corev1.Node)
 			if !ok {
 				return false
+			}
+
+			// RadicalInPlaceUpdatePoC: also fire when selected-for-update=true is newly added.
+			//
+			// In the standard flow, this Node watch only fires when the gardenlet sets the
+			// InPlaceUpdate condition to ReadyForUpdate (after drain completes). In the PoC,
+			// the gardenlet drain step is skipped entirely: trigger-update adds
+			// selected-for-update=true directly to the node, which is what GNA needs to see
+			// in order to enter the forced-shutdown path.
+			//
+			// Without this predicate branch, the Node watch never fires after trigger-update
+			// adds the label, so GNA is never re-invoked. The reconcile that ran at node boot
+			// saw selected-for-update=false and took the normal path; there is no subsequent
+			// event to bring GNA back. MCM's MachineInPlaceUpdateTimeout then expires and MCM
+			// cordons and drains the node, defeating the entire purpose of the PoC.
+			oldSelected := oldNode.Labels["node.machine.sapcloud.io/selected-for-update"]
+			newSelected := newNode.Labels["node.machine.sapcloud.io/selected-for-update"]
+			if oldSelected != "true" && newSelected == "true" {
+				return true
 			}
 
 			return !nodeHasInPlaceUpdateConditionWithReasonReadyForUpdate(oldNode.Status.Conditions) && nodeHasInPlaceUpdateConditionWithReasonReadyForUpdate(newNode.Status.Conditions)

@@ -139,7 +139,7 @@ type Reconciler struct {
 func (r *Reconciler) Reconcile(ctx context.Context, request reconcile.Request) (reconcile.Result, error) {
 	log := logf.FromContext(ctx)
 
-	log.Info("RadicalInPlaceUpdatePOC: Reconcile called", "request", request.NamespacedName)
+	log.Info("RadicalInPlaceUpdatePoC: Reconcile called", "request", request.NamespacedName)
 
 	secret := &corev1.Secret{}
 	if err := r.Client.Get(ctx, request.NamespacedName, secret); err != nil {
@@ -162,7 +162,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, request reconcile.Request) (
 	}
 
 	if node != nil {
-		log.Info("RadicalInPlaceUpdatePOC: node state",
+		log.Info("RadicalInPlaceUpdatePoC: node state",
 			"node", node.Name,
 			"nodeCreated", nodeCreated,
 			"updateResultLabel", node.Labels[machinev1alpha1.LabelKeyNodeUpdateResult],
@@ -178,7 +178,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, request reconcile.Request) (
 			node.Labels["node.machine.sapcloud.io/selected-for-update"],
 		)
 	} else {
-		log.Info("RadicalInPlaceUpdatePOC: node is nil (not yet registered with API server)")
+		log.Info("RadicalInPlaceUpdatePoC: node is nil (not yet registered with API server)")
 		r.Recorder.Eventf(secret, nil, corev1.EventTypeNormal,
 			"RadicalInPlaceUpdatePoCNodeNil", "Reconcile",
 			"RadicalInPlaceUpdatePoC: node not yet registered with API server")
@@ -225,9 +225,35 @@ func (r *Reconciler) Reconcile(ctx context.Context, request reconcile.Request) (
 
 	serialReconciliationLease := newLeaderElectorForSecret(log, r.LeaseClient, r.Clock, secret, r.HostName)
 
-	if node != nil && node.Annotations[nodeagentconfigv1alpha1.AnnotationKeyChecksumAppliedOperatingSystemConfig] == oscChecksum {
+	// RadicalInPlaceUpdatePoC: do not take the up-to-date early exit when selected-for-update=true
+	// is set on the node.
+	//
+	// Background: in the PoC, the GNA OSC secret is patched in-place and the ManagedResource is
+	// frozen with ignore/ignore-reconciliation annotations so gardenlet cannot overwrite the patched
+	// image. Because the MR is frozen, the OSC checksum in the secret never changes, and the node
+	// annotation checksum/cloud-config-data matches the secret checksum from the moment the node
+	// first boots.
+	//
+	// When trigger-update later adds selected-for-update=true to the node, the standard early-exit
+	// at this line fires ("Configuration on this node is up to date") and the reconcile returns
+	// before reaching the synthesis block at line ~407 that sets oscChanges.InPlaceUpdates.OperatingSystem=true.
+	// As a result, GNA never enters the forced-shutdown path and MCM's MachineInPlaceUpdateTimeout
+	// eventually expires, causing MCM to cordon and drain the node instead.
+	//
+	// Fix: skip the early exit when selected-for-update=true is on the node so the reconcile falls
+	// through to the synthesis block. The synthesis block then synthesises the OS update flag
+	// (see the RadicalInPlaceUpdatePoC comment there) and the forced-shutdown path is entered.
+	//
+	// Note: the predicate in add.go was also updated to enqueue a reconcile when selected-for-update
+	// transitions from absent/false to "true". Without that predicate change, GNA would not even
+	// be re-invoked after trigger-update adds the label.
+	pocSelectedForUpdate := node != nil && node.Labels["node.machine.sapcloud.io/selected-for-update"] == "true"
+	if node != nil && node.Annotations[nodeagentconfigv1alpha1.AnnotationKeyChecksumAppliedOperatingSystemConfig] == oscChecksum && !pocSelectedForUpdate {
 		log.Info("Configuration on this node is up to date, nothing to be done")
 		return reconcile.Result{}, serialReconciliationLease.release(ctx)
+	}
+	if pocSelectedForUpdate && node.Annotations[nodeagentconfigv1alpha1.AnnotationKeyChecksumAppliedOperatingSystemConfig] == oscChecksum {
+		log.Info("RadicalInPlaceUpdatePoC: selected-for-update=true on up-to-date node, bypassing early exit to enter forced-shutdown path")
 	}
 
 	osVersion, err := GetOSVersion(osc.Spec.InPlaceUpdates, r.FS)
@@ -337,7 +363,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, request reconcile.Request) (
 		return reconcile.Result{}, fmt.Errorf("failed calculating the OSC changes: %w", err)
 	}
 
-	log.Info("RadicalInPlaceUpdatePOC: oscChanges computed",
+	log.Info("RadicalInPlaceUpdatePoC: oscChanges computed",
 		"oscInPlaceUpdatesNil", osc.Spec.InPlaceUpdates == nil,
 		"isInPlaceUpdate", isInPlaceUpdate(oscChanges),
 		"osUpdate", oscChanges.InPlaceUpdates.OperatingSystem,
@@ -388,6 +414,46 @@ func (r *Reconciler) Reconcile(ctx context.Context, request reconcile.Request) (
 		}
 	}
 
+	// RadicalInPlaceUpdatePoC: synthesise the OS update flag when selected-for-update=true is set
+	// but oscChanges carries no in-place update signal.
+	//
+	// Why this is needed (PoC only, not for production):
+	// In production, gardenlet writes the new OS version into osc.spec.inPlaceUpdates when it
+	// detects the worker pool image version changed. That is what normally makes isInPlaceUpdate
+	// return true and triggers the forced-shutdown path.
+	//
+	// In this PoC we annotate the GNA ManagedResource with resources.gardener.cloud/ignore=true
+	// to prevent gardenlet from overwriting our patched node-agent image in the seed secret.
+	// A side effect is that gardenlet also stops updating osc.spec.inPlaceUpdates, so GNA never
+	// sees an in-place update signal from the OSC and takes the early exit instead.
+	//
+	// The workaround: use the node label node.machine.sapcloud.io/selected-for-update=true as a
+	// direct trigger. In production the ignore annotation would not be used, gardenlet would
+	// update osc.spec.inPlaceUpdates normally, and this block would never fire.
+	if node != nil &&
+		node.Labels["node.machine.sapcloud.io/selected-for-update"] == "true" &&
+		!isInPlaceUpdate(oscChanges) {
+		log.Info("RadicalInPlaceUpdatePoC: selected-for-update=true but oscChanges has no in-place update flag: synthesising OS update flag to trigger forced-shutdown path")
+		oscChanges.InPlaceUpdates.OperatingSystem = true
+		// Clear the updating-operating-system-version annotation if it is present.
+		//
+		// In the PoC, the OSC is frozen at the current node version. When trigger-update
+		// re-selects the node after a previous failed attempt, the node carries the stale
+		// updating-operating-system-version annotation from that prior run. Its value equals
+		// osc.Spec.InPlaceUpdates.OperatingSystemVersion (both are the frozen current version).
+		// The rollback-detection check at performInPlaceUpdate would then fire immediately
+		// and abort the update with a terminal error. Remove the annotation so the check
+		// does not fire and the actual update command is invoked.
+		if _, hasStaleAnnotation := node.Annotations[annotationUpdatingOperatingSystemVersion]; hasStaleAnnotation {
+			log.Info("RadicalInPlaceUpdatePoC: clearing stale updating-operating-system-version annotation before update attempt")
+			patch := client.MergeFrom(node.DeepCopy())
+			delete(node.Annotations, annotationUpdatingOperatingSystemVersion)
+			if err := r.Client.Patch(ctx, node, patch); err != nil {
+				return reconcile.Result{}, fmt.Errorf("RadicalInPlaceUpdatePoC: failed to clear stale updating-operating-system-version annotation: %w", err)
+			}
+		}
+	}
+
 	if isInPlaceUpdate(oscChanges) {
 		// In case of in-place update, we use retries for certain cases like OS update with higher timeouts,
 		// so we need to overwrite the context to use a longer timeout.
@@ -396,7 +462,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, request reconcile.Request) (
 		defer cancel()
 
 		hasReadyForUpdate := nodeHasInPlaceUpdateConditionWithReasonReadyForUpdate(node.Status.Conditions)
-		log.Info("RadicalInPlaceUpdatePOC: isInPlaceUpdate=true",
+		log.Info("RadicalInPlaceUpdatePoC: isInPlaceUpdate=true",
 			"hasReadyForUpdateCondition", hasReadyForUpdate,
 			"isControlPlaneNode", isControlPlaneNode,
 			"updateResultLabel", node.Labels[machinev1alpha1.LabelKeyNodeUpdateResult],
@@ -428,7 +494,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, request reconcile.Request) (
 
 				// PoC: forced-shutdown path. For any non-control-plane in-place update, GNA stops
 				// the kubelet and all pods itself instead of waiting for MCM to drain the node.
-				log.Info("RadicalInPlaceUpdatePOC: entering forced-shutdown path",
+				log.Info("RadicalInPlaceUpdatePoC: entering forced-shutdown path",
 					"node", node.Name,
 					"oscInPlaceUpdatesNil", osc.Spec.InPlaceUpdates == nil,
 				)
@@ -437,14 +503,14 @@ func (r *Reconciler) Reconcile(ctx context.Context, request reconcile.Request) (
 					"RadicalInPlaceUpdatePoC: entering forced-shutdown path on node %s", node.Name)
 				if osc.Spec.InPlaceUpdates != nil {
 					const forcedShutdownGracePeriod = 30 * time.Second
-					log.Info("RadicalInPlaceUpdatePOC: stopping kubelet and pods before update", "gracePeriod", forcedShutdownGracePeriod)
+					log.Info("RadicalInPlaceUpdatePoC: stopping kubelet and pods before update", "gracePeriod", forcedShutdownGracePeriod)
 					if err := r.stopKubeletAndPodsBeforeUpdate(ctx, log, node, forcedShutdownGracePeriod); err != nil {
 						r.Recorder.Eventf(node, nil, corev1.EventTypeWarning,
 							"RadicalInPlaceUpdatePoCForcedShutdownFailed", "ForcedShutdown",
 							"RadicalInPlaceUpdatePoC: stopKubeletAndPodsBeforeUpdate failed on node %s: %v", node.Name, err)
 						return reconcile.Result{}, fmt.Errorf("stopKubeletAndPodsBeforeUpdate failed: %w", err)
 					}
-					log.Info("RadicalInPlaceUpdatePOC: forced-shutdown complete, setting ReadyForUpdate condition")
+					log.Info("RadicalInPlaceUpdatePoC: forced-shutdown complete, setting ReadyForUpdate condition")
 					r.Recorder.Eventf(node, nil, corev1.EventTypeNormal,
 						"RadicalInPlaceUpdatePoCForcedShutdownDone", "ForcedShutdown",
 						"RadicalInPlaceUpdatePoC: forced-shutdown complete on node %s, setting ReadyForUpdate", node.Name)
@@ -452,9 +518,9 @@ func (r *Reconciler) Reconcile(ctx context.Context, request reconcile.Request) (
 					patch := client.StrategicMergeFrom(node.DeepCopy())
 					setReadyForUpdateCondition(node, metav1.NewTime(r.Clock.Now()))
 					if err := r.Client.Status().Patch(ctx, node, patch); err != nil {
-						return reconcile.Result{}, fmt.Errorf("RadicalInPlaceUpdatePOC: failed to set ReadyForUpdate condition on node %s: %w", node.Name, err)
+						return reconcile.Result{}, fmt.Errorf("RadicalInPlaceUpdatePoC: failed to set ReadyForUpdate condition on node %s: %w", node.Name, err)
 					}
-					log.Info("RadicalInPlaceUpdatePOC: ReadyForUpdate condition set, falling through to performInPlaceUpdate")
+					log.Info("RadicalInPlaceUpdatePoC: ReadyForUpdate condition set, falling through to performInPlaceUpdate")
 					r.Recorder.Eventf(node, nil, corev1.EventTypeNormal,
 						"RadicalInPlaceUpdatePoCReadyForUpdate", "ForcedShutdown",
 						"RadicalInPlaceUpdatePoC: ReadyForUpdate condition set on node %s, proceeding to OS update", node.Name)
@@ -479,7 +545,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, request reconcile.Request) (
 			"certificateAuthoritiesRotation", oscChanges.InPlaceUpdates.CertificateAuthoritiesRotation, "serviceAccountKeyRotation", oscChanges.InPlaceUpdates.ServiceAccountKeyRotation,
 		)
 	} else {
-		log.Info("RadicalInPlaceUpdatePOC: isInPlaceUpdate=false (normal OSC apply, not an in-place update)")
+		log.Info("RadicalInPlaceUpdatePoC: isInPlaceUpdate=false (normal OSC apply, not an in-place update)")
 	}
 
 	log.Info("Applying new or changed inline and secretRef files")
@@ -554,7 +620,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, request reconcile.Request) (
 		return reconcile.Result{}, err
 	}
 
-	log.Info("RadicalInPlaceUpdatePOC: performInPlaceUpdate returned (or was no-op for non-update reconcile)")
+	log.Info("RadicalInPlaceUpdatePoC: performInPlaceUpdate returned (or was no-op for non-update reconcile)")
 	log.Info("Successfully applied operating system config")
 
 	if !r.SkipWritingStateFiles {
@@ -576,7 +642,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, request reconcile.Request) (
 	}
 
 	if node == nil {
-		log.Info("RadicalInPlaceUpdatePOC: node is still nil after OSC apply - waiting for kubelet to register node")
+		log.Info("RadicalInPlaceUpdatePoC: node is still nil after OSC apply - waiting for kubelet to register node")
 		log.Info("Waiting for Node to get registered by kubelet, requeuing")
 		return reconcile.Result{RequeueAfter: 5 * time.Second}, nil
 	}
